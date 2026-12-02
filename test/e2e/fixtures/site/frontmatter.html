@@ -1,0 +1,1 @@
+{{ $d := splitFrontMatter (readFile "post.md") }}{{ $d.Meta.title }}|{{ trim $d.Body }}

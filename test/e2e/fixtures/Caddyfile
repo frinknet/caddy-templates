@@ -1,0 +1,20 @@
+{
+	templates {
+		include /test/site/functions
+		include /test/site/parts .tmpl
+	}
+}
+
+:8080 {
+	root * /test/site
+	templates
+	file_server
+}
+
+:8081 {
+	root * /test/site
+	templates {
+		between <% %>
+	}
+	file_server
+}
