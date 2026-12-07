@@ -45,7 +45,7 @@ func (h *handle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestHTTPInclude(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 	for i, test := range []struct {
 		uri     string
 		handler *handle
@@ -71,7 +71,7 @@ func TestHTTPInclude(t *testing.T) {
 }
 
 func TestMarkdown(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 
 	for i, test := range []struct {
 		body   string
@@ -123,7 +123,7 @@ func TestCookie(t *testing.T) {
 			expect:     "cookieValue",
 		},
 	} {
-		tplContext := getContextOrFail(t)
+		tplContext, _ := getContextOrFail(t)
 		tplContext.Req.AddCookie(test.cookie)
 		actual := tplContext.Cookie(test.cookieName)
 		if actual != test.expect {
@@ -154,12 +154,12 @@ func TestImport(t *testing.T) {
 			shouldErr:   true,
 		},
 	} {
-		tplContext := getContextOrFail(t)
+		tplContext, root := getContextOrFail(t)
 		var absFilePath string
 
 		// create files for test case
 		if test.fileName != "" {
-			absFilePath := filepath.Join(fmt.Sprintf("%s", tplContext.Root), test.fileName)
+			absFilePath := filepath.Join(root, test.fileName)
 			if err := os.WriteFile(absFilePath, []byte(test.fileContent), os.ModePerm); err != nil {
 				os.Remove(absFilePath)
 				t.Fatalf("Test %d: Expected no error creating file, got: '%s'", i, err.Error())
@@ -212,7 +212,7 @@ func TestNestedInclude(t *testing.T) {
 			child2File: "file2",
 		},
 	} {
-		context := getContextOrFail(t)
+		context, root := getContextOrFail(t)
 		var absFilePath string
 		var absFilePath0 string
 		var absFilePath1 string
@@ -221,21 +221,21 @@ func TestNestedInclude(t *testing.T) {
 
 		// create files and for test case
 		if test.parentFile != "" {
-			absFilePath = filepath.Join(fmt.Sprintf("%s", context.Root), test.parentFile)
+			absFilePath = filepath.Join(root, test.parentFile)
 			if err := os.WriteFile(absFilePath, []byte(test.parent), os.ModePerm); err != nil {
 				os.Remove(absFilePath)
 				t.Fatalf("Test %d: Expected no error creating file, got: '%s'", i, err.Error())
 			}
 		}
 		if test.childFile != "" {
-			absFilePath0 = filepath.Join(fmt.Sprintf("%s", context.Root), test.childFile)
+			absFilePath0 = filepath.Join(root, test.childFile)
 			if err := os.WriteFile(absFilePath0, []byte(test.child), os.ModePerm); err != nil {
 				os.Remove(absFilePath0)
 				t.Fatalf("Test %d: Expected no error creating file, got: '%s'", i, err.Error())
 			}
 		}
 		if test.child2File != "" {
-			absFilePath1 = filepath.Join(fmt.Sprintf("%s", context.Root), test.child2File)
+			absFilePath1 = filepath.Join(root, test.child2File)
 			if err := os.WriteFile(absFilePath1, []byte(test.child2), os.ModePerm); err != nil {
 				os.Remove(absFilePath0)
 				t.Fatalf("Test %d: Expected no error creating file, got: '%s'", i, err.Error())
@@ -321,12 +321,12 @@ func TestInclude(t *testing.T) {
 			args:        "text",
 		},
 	} {
-		tplContext := getContextOrFail(t)
+		tplContext, root := getContextOrFail(t)
 		var absFilePath string
 
 		// create files for test case
 		if test.fileName != "" {
-			absFilePath := filepath.Join(fmt.Sprintf("%s", tplContext.Root), test.fileName)
+			absFilePath := filepath.Join(root, test.fileName)
 			if err := os.WriteFile(absFilePath, []byte(test.fileContent), os.ModePerm); err != nil {
 				os.Remove(absFilePath)
 				t.Fatalf("Test %d: Expected no error creating file, got: '%s'", i, err.Error())
@@ -354,7 +354,7 @@ func TestInclude(t *testing.T) {
 }
 
 func TestCookieMultipleCookies(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 
 	cookieNameBase, cookieValueBase := "cookieName", "cookieValue"
 
@@ -375,7 +375,7 @@ func TestCookieMultipleCookies(t *testing.T) {
 }
 
 func TestIP(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 	for i, test := range []struct {
 		inputRemoteAddr string
 		expect          string
@@ -394,7 +394,7 @@ func TestIP(t *testing.T) {
 }
 
 func TestStripHTML(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 
 	for i, test := range []struct {
 		input  string
@@ -506,16 +506,18 @@ func TestFileListing(t *testing.T) {
 			fileNames: nil,
 			inputBase: filepath.Join("..", "..", "..", "..", "..", "etc"),
 			shouldErr: true,
-			verifyErr: func(err error) bool { return errors.Is(err, fs.ErrNotExist) },
+			verifyErr: func(err error) bool {
+				return errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid)
+			},
 		},
 	} {
-		tplContext := getContextOrFail(t)
+		tplContext, root := getContextOrFail(t)
 		var dirPath string
 		var err error
 
 		// create files for test case
 		if test.fileNames != nil {
-			dirPath, err = os.MkdirTemp(fmt.Sprintf("%s", tplContext.Root), "caddy_ctxtest")
+			dirPath, err = os.MkdirTemp(root, "caddy_ctxtest")
 			if err != nil {
 				t.Fatalf("Test %d: Expected no error creating directory, got: '%s'", i, err.Error())
 			}
@@ -563,7 +565,7 @@ func TestFileListing(t *testing.T) {
 }
 
 func TestSplitFrontMatter(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 
 	for i, test := range []struct {
 		input  string
@@ -646,7 +648,7 @@ title = "Welcome"
 }
 
 func TestHumanize(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 	for i, test := range []struct {
 		format    string
 		inputData string
@@ -694,32 +696,32 @@ func TestHumanize(t *testing.T) {
 	}
 }
 
-func getContextOrFail(t *testing.T) TemplateContext {
-	tplContext, err := initTestContext()
+func getContextOrFail(t *testing.T) (TemplateContext, string) {
+	tplContext, root, err := initTestContext()
 	t.Cleanup(func() {
-		os.RemoveAll(string(tplContext.Root.(http.Dir)))
+		os.RemoveAll(root)
 	})
 	if err != nil {
 		t.Fatalf("failed to prepare test context: %v", err)
 	}
-	return tplContext
+	return tplContext, root
 }
 
-func initTestContext() (TemplateContext, error) {
+func initTestContext() (TemplateContext, string, error) {
 	body := bytes.NewBufferString("request body")
 	request, err := http.NewRequest("GET", "https://example.com/foo/bar", body)
 	if err != nil {
-		return TemplateContext{}, err
+		return TemplateContext{}, "", err
 	}
 	tmpDir, err := os.MkdirTemp(os.TempDir(), "caddy")
 	if err != nil {
-		return TemplateContext{}, err
+		return TemplateContext{}, "", err
 	}
 	return TemplateContext{
-		Root:       http.Dir(tmpDir),
+		Root:       os.DirFS(tmpDir),
 		Req:        request,
 		RespHeader: WrappedHeader{make(http.Header)},
-	}, nil
+	}, tmpDir, nil
 }
 
 // TestFuncPlaceholderPropagatesOnlyBodyLimitMarker verifies that the template
@@ -776,8 +778,7 @@ func TestFuncPlaceholderPropagatesOnlyBodyLimitMarker(t *testing.T) {
 // metacharacter expands against the root and parses every match, so a tree of
 // partials can be pulled in with one import.
 func TestImportGlob(t *testing.T) {
-	tplContext := getContextOrFail(t)
-	root := string(tplContext.Root.(http.Dir))
+	tplContext, root := getContextOrFail(t)
 
 	// two subdirectories, each with an inc file that defines a template
 	for _, dir := range []string{"base", "other"} {
@@ -817,7 +818,7 @@ func TestImportGlob(t *testing.T) {
 // TestImportGlobNoMatch verifies that a glob that matches nothing is an error,
 // not a silent no-op.
 func TestImportGlobNoMatch(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 	tplContext.NewTemplate("parent")
 	if _, err := tplContext.funcImport("/nope/*/inc"); err == nil {
 		t.Fatal("expected an error for a glob with no matches, got nil")
@@ -827,7 +828,7 @@ func TestImportGlobNoMatch(t *testing.T) {
 // TestBuildDotNoAttach verifies that with no attach configured the dot is the
 // context itself, so behavior is unchanged from the stock handler.
 func TestBuildDotNoAttach(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 	if got := tplContext.buildDot(); got != &tplContext {
 		t.Errorf("with no attach the dot should be the context, got %T", got)
 	}
@@ -837,7 +838,7 @@ func TestBuildDotNoAttach(t *testing.T) {
 // (including a placeholder) and buildDot exposes it as a dot key alongside the
 // context's public surface.
 func TestResolveAttachAndBuildDot(t *testing.T) {
-	tplContext := getContextOrFail(t)
+	tplContext, _ := getContextOrFail(t)
 	tplContext.config = &Templates{Attach: []AttachEntry{{Name: "Route", Value: "/static"}}}
 	tplContext.resolveAttach(tplContext.Req)
 
@@ -860,8 +861,7 @@ func TestResolveAttachAndBuildDot(t *testing.T) {
 // configured file as the whole response, sets the content type from its
 // extension, and does not call the next handler.
 func TestServeRenderWritesFile(t *testing.T) {
-	tplContext := getContextOrFail(t)
-	root := string(tplContext.Root.(http.Dir))
+	tplContext, root := getContextOrFail(t)
 	if err := os.WriteFile(filepath.Join(root, "thing.tpl"), []byte(`hi {{ "there" }}`), os.ModePerm); err != nil {
 		t.Fatal(err)
 	}

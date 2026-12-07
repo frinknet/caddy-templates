@@ -50,7 +50,7 @@ import (
 
 // TemplateContext is the TemplateContext with which HTTP templates are executed.
 type TemplateContext struct {
-	Root        http.FileSystem
+	Root        fs.FS
 	Req         *http.Request
 	Args        []any // defined by arguments to funcInclude
 	RespHeader  WrappedHeader
@@ -340,7 +340,7 @@ func (c TemplateContext) readFileToBuffer(filename string, bodyBuf *bytes.Buffer
 		return fmt.Errorf("root file system not specified")
 	}
 
-	file, err := c.Root.Open(filename)
+	file, err := c.Root.Open(cleanFSPath(filename))
 	if err != nil {
 		return err
 	}
@@ -470,13 +470,19 @@ func (c *TemplateContext) funcImport(filename string) (string, error) {
 	return "", nil
 }
 
-// globFS expands a glob pattern against an http.FileSystem, returning the
-// matching paths. It walks the pattern segment by segment, matching each
-// segment with path.Match against the entries of the directory above it, so it
-// works with http.Dir, whose Open cleans the path and cannot see a wildcard.
+// cleanFSPath returns a path suitable for fs.FS operations: cleaned and
+// relative, with no leading slash. fs.FS implementations reject paths that
+// begin with "/".
+func cleanFSPath(name string) string {
+	return strings.TrimPrefix(path.Clean(name), "/")
+}
+
+// globFS expands a glob pattern against an fs.FS, returning the matching
+// paths. It walks the pattern segment by segment, matching each segment with
+// path.Match against the entries of the directory above it.
 // A pattern with no metacharacter is returned unchanged, so a literal path that
 // does not exist is reported as no match rather than opened.
-func globFS(fsys http.FileSystem, pattern string) ([]string, error) {
+func globFS(fsys fs.FS, pattern string) ([]string, error) {
 	// split into segments, keeping the leading slash so results are absolute
 	trimmed := strings.TrimPrefix(pattern, "/")
 	segments := strings.Split(trimmed, "/")
@@ -501,13 +507,8 @@ func globFS(fsys http.FileSystem, pattern string) ([]string, error) {
 			return walk(next, idx+1)
 		}
 
-		// open the directory and match each entry against the segment
-		f, err := fsys.Open(dir)
-		if err != nil {
-			return err
-		}
-		entries, err := f.Readdir(-1)
-		f.Close()
+		// read the directory and match each entry against the segment
+		entries, err := fs.ReadDir(fsys, dir)
 		if err != nil {
 			return err
 		}
@@ -531,7 +532,7 @@ func globFS(fsys http.FileSystem, pattern string) ([]string, error) {
 		return nil
 	}
 
-	if err := walk("/", 0); err != nil {
+	if err := walk(".", 0); err != nil {
 		return nil, err
 	}
 	return matches, nil
@@ -787,13 +788,7 @@ func (c TemplateContext) funcListFiles(name string) ([]string, error) {
 		return nil, fmt.Errorf("root file system not specified")
 	}
 
-	dir, err := c.Root.Open(path.Clean(name))
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-
-	stat, err := dir.Stat()
+	stat, err := fs.Stat(c.Root, cleanFSPath(name))
 	if err != nil {
 		return nil, err
 	}
@@ -801,14 +796,14 @@ func (c TemplateContext) funcListFiles(name string) ([]string, error) {
 		return nil, fmt.Errorf("%v is not a directory", name)
 	}
 
-	dirInfo, err := dir.Readdir(0)
+	entries, err := fs.ReadDir(c.Root, cleanFSPath(name))
 	if err != nil {
 		return nil, err
 	}
 
-	names := make([]string, len(dirInfo))
-	for i, fileInfo := range dirInfo {
-		names[i] = fileInfo.Name()
+	names := make([]string, len(entries))
+	for i, entry := range entries {
+		names[i] = entry.Name()
 	}
 
 	return names, nil
@@ -819,7 +814,7 @@ func (c TemplateContext) funcFileExists(filename string) (bool, error) {
 	if c.Root == nil {
 		return false, fmt.Errorf("root file system not specified")
 	}
-	file, err := c.Root.Open(filename)
+	file, err := c.Root.Open(cleanFSPath(filename))
 	if err == nil {
 		file.Close()
 		return true, nil
@@ -833,7 +828,7 @@ func (c TemplateContext) funcFileStat(filename string) (fs.FileInfo, error) {
 		return nil, fmt.Errorf("root file system not specified")
 	}
 
-	file, err := c.Root.Open(path.Clean(filename))
+	file, err := c.Root.Open(cleanFSPath(filename))
 	if err != nil {
 		return nil, err
 	}

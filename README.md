@@ -116,7 +116,7 @@ templates [<matcher>] {
 | --- | --- | --- |
 | `mime` | `text/html`, `text/plain`, `text/markdown` | response content types to render |
 | `between` | `{{` `}}` | template delimiters, exactly two |
-| `root` | `{http.vars.root}` | filesystem root for `include` and friends |
+| `root` | `{http.vars.root}` | filesystem root for `include` and friends |<fsname>:path` may be used to select a named filesystem registered in the `filesystem` global option; an unprefixed path uses the local OS filesystem |
 | `attach <name> <value...>` | none | attach a value (placeholders allowed) to the dot as `{{ .Name }}`; repeatable |
 | `render <file>` | none | render one file from `root` as the whole response and stop; terminal, no `file_server` |
 | `extensions` | none, all are loaded | configure a function module or limit which load |

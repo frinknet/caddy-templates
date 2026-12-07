@@ -18,10 +18,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"mime"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
@@ -504,6 +507,7 @@ type Templates struct {
 	customFuncs []template.FuncMap
 	funcs       *funcSet
 	sprigFuncs  template.FuncMap
+	fsmap       caddy.FileSystems // filesystem registry, set during Provision
 	logger      *zap.Logger
 }
 
@@ -531,6 +535,7 @@ func (Templates) CaddyModule() caddy.ModuleInfo {
 // Provision provisions t.
 func (t *Templates) Provision(ctx caddy.Context) error {
 	t.logger = ctx.Logger()
+	t.fsmap = ctx.FileSystems()
 
 	// build the sprig functions with the server's logger, so that the warnings
 	// about deprecated signatures show up in the log instead of on stderr
@@ -713,17 +718,68 @@ func bodyAllowedForStatus(status int) bool {
 	return true
 }
 
-// fileSystem returns the http.FileSystem the handler reads from, with the
-// configured root resolved against the request's replacer.
-func (t *Templates) fileSystem(r *http.Request) http.FileSystem {
+// fileSystem returns the fs.FS the handler reads from, with the configured
+// root resolved against the request's replacer. The root may be prefixed with
+// a filesystem name and a colon (e.g. "local:/srv/site") to select a named
+// filesystem registered in the Caddy config; an unprefixed path uses the
+// default (local OS) filesystem.
+func (t *Templates) fileSystem(r *http.Request) fs.FS {
 	if t.FileRoot == "" {
 		return nil
 	}
 	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-	if repl == nil {
-		return http.Dir(t.FileRoot)
+	root := t.FileRoot
+	if repl != nil {
+		root = repl.ReplaceAll(root, ".")
 	}
-	return http.Dir(repl.ReplaceAll(t.FileRoot, "."))
+
+	// split into filesystem name and path: "fsname:path" or just "path"
+	fsName, fsPath := splitFSRoot(root)
+
+	// look up the named filesystem; fall back to the default (local OS)
+	var baseFS fs.FS
+	if t.fsmap != nil {
+		if fsName != "" {
+			if v, ok := t.fsmap.Get(fsName); ok {
+				baseFS = v
+			}
+		}
+		if baseFS == nil {
+			baseFS = t.fsmap.Default()
+		}
+	}
+	if baseFS == nil {
+		baseFS = osFS{}
+	}
+
+	// if there is a subdirectory path, root the filesystem there
+	if fsPath != "" && fsPath != "." {
+		// fs.Sub requires a valid fs.FS path (no leading slash).
+		// For absolute OS paths, use os.DirFS directly.
+		if filepath.IsAbs(fsPath) {
+			return os.DirFS(fsPath)
+		}
+		if sub, err := fs.Sub(baseFS, cleanFSPath(fsPath)); err == nil {
+			return sub
+		}
+		return nil
+	}
+	return baseFS
+}
+
+// osFS is an fs.FS backed by the local operating system's file system.
+type osFS struct{}
+
+func (osFS) Open(name string) (fs.File, error) { return os.Open(name) }
+
+// splitFSRoot splits a root string into filesystem name and path. The format
+// is "fsname:path"; if there is no colon, the whole string is the path and the
+// filesystem name is empty (meaning the default/local OS filesystem).
+func splitFSRoot(root string) (fsName, fsPath string) {
+	if i := strings.Index(root, ":"); i >= 0 {
+		return root[:i], root[i+1:]
+	}
+	return "", root
 }
 
 // serveRender renders the configured file as the whole response. It is the
