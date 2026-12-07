@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net/http"
+	"path"
 	"reflect"
 	"regexp"
 	"sort"
@@ -485,10 +487,31 @@ type Templates struct {
 	// configuration or to restrict which functions are loaded.
 	ExtensionsRaw caddy.ModuleMap `json:"match,omitempty" caddy:"namespace=http.handlers.templates.functions"`
 
+	// Attach lists values to attach to the template dot for every request this
+	// handler serves, so a template reads one as {{ .Name }} without the caller
+	// threading it through .Args. The value may contain placeholders, which are
+	// resolved per request. When Attach is set, the template dot is a map that
+	// carries the context's public surface ({{ .Args }}, {{ .Cookie }}, ...) plus
+	// the attached names; with no Attach the dot is the context, as before.
+	Attach []AttachEntry `json:"attach,omitempty"`
+
+	// Render is a file from FileRoot to render as the whole response for every
+	// request this handler serves. When set, the handler is terminal: it renders
+	// the file and does not call the next handler, so a site needs neither
+	// file_server nor a response body to render.
+	Render string `json:"render,omitempty"`
+
 	customFuncs []template.FuncMap
 	funcs       *funcSet
 	sprigFuncs  template.FuncMap
 	logger      *zap.Logger
+}
+
+// AttachEntry is one name and value attached to the template dot by the attach
+// subdirective. The value may contain placeholders, resolved per request.
+type AttachEntry struct {
+	Name  string `json:"name,omitempty"`
+	Value string `json:"value,omitempty"`
 }
 
 // CustomFunctions is the interface for registering custom template functions.
@@ -618,6 +641,12 @@ func (t *Templates) Validate() error {
 }
 
 func (t *Templates) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	// render is a terminal handler: it renders one file as the whole response
+	// and does not call the next handler, so a site needs no file_server
+	if t.Render != "" {
+		return t.serveRender(w, r)
+	}
+
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer bufPool.Put(buf)
@@ -684,21 +713,96 @@ func bodyAllowedForStatus(status int) bool {
 	return true
 }
 
-// executeTemplate executes the template contained in wb.buf and replaces it with the results.
-func (t *Templates) executeTemplate(rr caddyhttp.ResponseRecorder, r *http.Request) error {
-	var fs http.FileSystem
-	if t.FileRoot != "" {
-		repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-		fs = http.Dir(repl.ReplaceAll(t.FileRoot, "."))
+// fileSystem returns the http.FileSystem the handler reads from, with the
+// configured root resolved against the request's replacer.
+func (t *Templates) fileSystem(r *http.Request) http.FileSystem {
+	if t.FileRoot == "" {
+		return nil
 	}
+	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	if repl == nil {
+		return http.Dir(t.FileRoot)
+	}
+	return http.Dir(repl.ReplaceAll(t.FileRoot, "."))
+}
+
+// serveRender renders the configured file as the whole response. It is the
+// terminal path used when the render subdirective is set, so no next handler
+// (such as file_server) is called and no request body needs to be produced.
+func (t *Templates) serveRender(w http.ResponseWriter, r *http.Request) error {
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer bufPool.Put(buf)
 
 	ctx := &TemplateContext{
-		Root:        fs,
+		Root:        t.fileSystem(r),
+		Req:         r,
+		RespHeader:  WrappedHeader{w.Header()},
+		config:      t,
+		CustomFuncs: t.customFuncs,
+	}
+	ctx.resolveAttach(r)
+
+	// read the file into the buffer, then render it in place
+	err := ctx.readFileToBuffer(t.Render, buf)
+	if err != nil {
+		w.Header().Del("Content-Length")
+		w.Header().Del("Content-Type")
+		return caddyhttp.Error(http.StatusInternalServerError, err)
+	}
+
+	err = ctx.executeTemplateInBuffer(t.Render, buf)
+	if err != nil {
+		// the rendered file is the response, so the headers describing a body
+		// the underlying handler produced would be wrong to send
+		w.Header().Del("Content-Length")
+		w.Header().Del("Content-Type")
+		w.Header().Del("Etag")
+		w.Header().Del("Last-Modified")
+		w.Header().Del("Accept-Ranges")
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("Content-Range")
+
+		if handlerErr, ok := errors.AsType[caddyhttp.HandlerError](err); ok {
+			return handlerErr
+		}
+		return caddyhttp.Error(http.StatusInternalServerError, explainTemplateError(err))
+	}
+
+	// set the content type from the file extension, so a .html page renders as
+	// text/html even though the request path does not end in .html; an unknown
+	// extension (such as .tpl) defaults to text/html, since render serves pages
+	ct := mime.TypeByExtension(path.Ext(t.Render))
+	if ct == "" {
+		ct = "text/html; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", ct)
+
+	// responses without a body (HEAD, 204, 304) can't advertise a length
+	if r.Method == http.MethodHead || !bodyAllowedForStatus(http.StatusOK) {
+		w.Header().Del("Content-Length")
+	} else {
+		w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	}
+	w.Header().Del("Accept-Ranges")
+	w.Header().Del("Last-Modified")
+	w.Header().Del("Etag")
+
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write(buf.Bytes())
+	return err
+}
+
+// executeTemplate executes the template contained in wb.buf and replaces it with the results.
+func (t *Templates) executeTemplate(rr caddyhttp.ResponseRecorder, r *http.Request) error {
+	ctx := &TemplateContext{
+		Root:        t.fileSystem(r),
 		Req:         r,
 		RespHeader:  WrappedHeader{rr.Header()},
 		config:      t,
 		CustomFuncs: t.customFuncs,
 	}
+	ctx.resolveAttach(r)
 
 	err := ctx.executeTemplateInBuffer(templateName(r), rr.Buffer())
 	if err != nil {

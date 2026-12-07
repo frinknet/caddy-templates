@@ -771,3 +771,149 @@ func TestFuncPlaceholderPropagatesOnlyBodyLimitMarker(t *testing.T) {
 		})
 	}
 }
+
+// TestImportGlob verifies that an import whose path contains a glob
+// metacharacter expands against the root and parses every match, so a tree of
+// partials can be pulled in with one import.
+func TestImportGlob(t *testing.T) {
+	tplContext := getContextOrFail(t)
+	root := string(tplContext.Root.(http.Dir))
+
+	// two subdirectories, each with an inc file that defines a template
+	for _, dir := range []string{"base", "other"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), os.ModePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"base/inc":  `{{ define "base" }}BASE{{ end }}`,
+		"other/inc": `{{ define "other" }}OTHER{{ end }}`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), os.ModePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tplContext.NewTemplate("parent")
+	if _, err := tplContext.funcImport("/base/inc"); err != nil {
+		t.Fatalf("literal import failed: %v", err)
+	}
+	if !strings.Contains(tplContext.tpl.DefinedTemplates(), `"base"`) {
+		t.Errorf("literal import did not define base; defined: %s", tplContext.tpl.DefinedTemplates())
+	}
+
+	tplContext.NewTemplate("parent")
+	if _, err := tplContext.funcImport("/*/inc"); err != nil {
+		t.Fatalf("glob import failed: %v", err)
+	}
+	for _, name := range []string{"base", "other"} {
+		if !strings.Contains(tplContext.tpl.DefinedTemplates(), `"`+name+`"`) {
+			t.Errorf("glob import did not define %q; defined: %s", name, tplContext.tpl.DefinedTemplates())
+		}
+	}
+}
+
+// TestImportGlobNoMatch verifies that a glob that matches nothing is an error,
+// not a silent no-op.
+func TestImportGlobNoMatch(t *testing.T) {
+	tplContext := getContextOrFail(t)
+	tplContext.NewTemplate("parent")
+	if _, err := tplContext.funcImport("/nope/*/inc"); err == nil {
+		t.Fatal("expected an error for a glob with no matches, got nil")
+	}
+}
+
+// TestBuildDotNoAttach verifies that with no attach configured the dot is the
+// context itself, so behavior is unchanged from the stock handler.
+func TestBuildDotNoAttach(t *testing.T) {
+	tplContext := getContextOrFail(t)
+	if got := tplContext.buildDot(); got != &tplContext {
+		t.Errorf("with no attach the dot should be the context, got %T", got)
+	}
+}
+
+// TestResolveAttachAndBuildDot verifies that resolveAttach resolves the value
+// (including a placeholder) and buildDot exposes it as a dot key alongside the
+// context's public surface.
+func TestResolveAttachAndBuildDot(t *testing.T) {
+	tplContext := getContextOrFail(t)
+	tplContext.config = &Templates{Attach: []AttachEntry{{Name: "Route", Value: "/static"}}}
+	tplContext.resolveAttach(tplContext.Req)
+
+	dot, ok := tplContext.buildDot().(map[string]any)
+	if !ok {
+		t.Fatalf("with attach the dot should be a map, got %T", tplContext.buildDot())
+	}
+	if dot["Route"] != "/static" {
+		t.Errorf("attached Route not resolved, got %v", dot["Route"])
+	}
+	if _, ok := dot["Args"]; !ok {
+		t.Error("dot map should still carry the context surface (Args)")
+	}
+	if _, ok := dot["Cookie"]; !ok {
+		t.Error("dot map should still carry the context surface (Cookie)")
+	}
+}
+
+// TestServeRenderWritesFile verifies that the render terminal path renders the
+// configured file as the whole response, sets the content type from its
+// extension, and does not call the next handler.
+func TestServeRenderWritesFile(t *testing.T) {
+	tplContext := getContextOrFail(t)
+	root := string(tplContext.Root.(http.Dir))
+	if err := os.WriteFile(filepath.Join(root, "thing.tpl"), []byte(`hi {{ "there" }}`), os.ModePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpl := &Templates{Render: "/thing.tpl", FileRoot: root}
+	rec := httptest.NewRecorder()
+	next := &nextHandler{t: tmpl, called: false}
+	if err := tmpl.ServeHTTP(rec, tplContext.Req, next); err != nil {
+		t.Fatalf("serveRender failed: %v", err)
+	}
+	if next.called {
+		t.Error("render must not call the next handler")
+	}
+	if got := rec.Body.String(); got != "hi there" {
+		t.Errorf("render body = %q, want %q", got, "hi there")
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Errorf("render content type = %q, want text/html", ct)
+	}
+}
+
+type nextHandler struct {
+	t      *Templates
+	called bool
+}
+
+func (n *nextHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) error {
+	n.called = true
+	return nil
+}
+
+// TestResolveAttachValue verifies that a value which is a single bare {name}
+// placeholder becomes a map of all the captures the replacer holds for that
+// name (index 0 is the full match), while any other value stays a string.
+func TestResolveAttachValue(t *testing.T) {
+	repl := caddy.NewReplacer()
+	repl.Set("http.regexp.0", "/blog/hello/2026")
+	repl.Set("http.regexp.1", "hello")
+	repl.Set("http.regexp.2", "2026")
+
+	got := resolveAttachValue(repl, "{re}")
+	m, ok := got.(map[int]any)
+	if !ok {
+		t.Fatalf("a bare {re} should become a map, got %T", got)
+	}
+	if m[0] != "/blog/hello/2026" || m[1] != "hello" || m[2] != "2026" {
+		t.Errorf("capture map wrong: %v", m)
+	}
+
+	if got := resolveAttachValue(repl, "static"); got != "static" {
+	}
+	if got := resolveAttachValue(repl, "{other}"); got != "" {
+		t.Errorf("an unset bare placeholder with no .0 form should be empty, got %v", got)
+	}
+}

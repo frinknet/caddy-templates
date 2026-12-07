@@ -26,6 +26,8 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +58,16 @@ type TemplateContext struct {
 
 	config *Templates
 	tpl    *template.Template
+
+	// attached holds the values resolved by resolveAttach for the current
+	// request, keyed by name. buildDot merges them into the template dot so a
+	// template reads one as {{ .Name }}.
+	attached map[string]any
+
+	// dot is the value the template is executed with. buildDot sets it to the
+	// context itself when no attach is configured, or to a map carrying the
+	// context's public surface plus the attached names when attach is used.
+	dot any
 	// dirSkip tracks which file to render for a name that is currently being
 	// rendered, so that a file calling its own name resolves to the entry
 	// below it in the load order instead of to itself. A nil map means every
@@ -402,21 +414,127 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 // file will be rendered within the current template by calling {{ block }} or
 // {{ template }} from the standard template library. If the imported file has
 // no {{ define }} blocks, the name of the import will be the path
+//
+// If the filename contains glob metacharacters (*, ?, or [), it is expanded
+// against the site root and every match is parsed into the template stack in
+// sorted order, so a single import can pull in a whole tree of partials:
+//
+//	{{ import "/srv/app/*/inc" }}
 func (c *TemplateContext) funcImport(filename string) (string, error) {
-	bodyBuf := bufPool.Get().(*bytes.Buffer)
-	bodyBuf.Reset()
-	defer bufPool.Put(bodyBuf)
+	if !strings.ContainsAny(filename, "*?[") {
+		bodyBuf := bufPool.Get().(*bytes.Buffer)
+		bodyBuf.Reset()
+		defer bufPool.Put(bodyBuf)
 
-	err := c.readFileToBuffer(filename, bodyBuf)
+		err := c.readFileToBuffer(filename, bodyBuf)
+		if err != nil {
+			return "", err
+		}
+
+		_, err = c.tpl.Parse(bodyBuf.String())
+		if err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+
+	if c.Root == nil {
+		return "", fmt.Errorf("root file system not specified")
+	}
+
+	matches, err := globFS(c.Root, path.Clean(filename))
 	if err != nil {
 		return "", err
 	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("import %s: no files matched", filename)
+	}
+	sort.Strings(matches)
 
-	_, err = c.tpl.Parse(bodyBuf.String())
-	if err != nil {
-		return "", err
+	for _, match := range matches {
+		bodyBuf := bufPool.Get().(*bytes.Buffer)
+		bodyBuf.Reset()
+
+		err := c.readFileToBuffer(match, bodyBuf)
+		if err != nil {
+			bufPool.Put(bodyBuf)
+			return "", err
+		}
+
+		_, err = c.tpl.Parse(bodyBuf.String())
+		bufPool.Put(bodyBuf)
+		if err != nil {
+			return "", err
+		}
 	}
 	return "", nil
+}
+
+// globFS expands a glob pattern against an http.FileSystem, returning the
+// matching paths. It walks the pattern segment by segment, matching each
+// segment with path.Match against the entries of the directory above it, so it
+// works with http.Dir, whose Open cleans the path and cannot see a wildcard.
+// A pattern with no metacharacter is returned unchanged, so a literal path that
+// does not exist is reported as no match rather than opened.
+func globFS(fsys http.FileSystem, pattern string) ([]string, error) {
+	// split into segments, keeping the leading slash so results are absolute
+	trimmed := strings.TrimPrefix(pattern, "/")
+	segments := strings.Split(trimmed, "/")
+
+	var matches []string
+	var walk func(dir string, idx int) error
+	walk = func(dir string, idx int) error {
+		if idx >= len(segments) {
+			matches = append(matches, dir)
+			return nil
+		}
+		seg := segments[idx]
+		last := idx == len(segments)-1
+
+		// a segment with no metacharacter is a literal name to descend into
+		if !strings.ContainsAny(seg, "*?[") {
+			next := path.Join(dir, seg)
+			if last {
+				matches = append(matches, next)
+				return nil
+			}
+			return walk(next, idx+1)
+		}
+
+		// open the directory and match each entry against the segment
+		f, err := fsys.Open(dir)
+		if err != nil {
+			return err
+		}
+		entries, err := f.Readdir(-1)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			ok, err := path.Match(seg, entry.Name())
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			next := path.Join(dir, entry.Name())
+			if last {
+				matches = append(matches, next)
+				continue
+			}
+			if err := walk(next, idx+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := walk("/", 0); err != nil {
+		return nil, err
+	}
+	return matches, nil
 }
 
 func (c *TemplateContext) executeTemplateInBuffer(tplName string, buf *bytes.Buffer) error {
@@ -429,7 +547,87 @@ func (c *TemplateContext) executeTemplateInBuffer(tplName string, buf *bytes.Buf
 
 	buf.Reset() // reuse buffer for output
 
-	return c.tpl.Execute(buf, c)
+	return c.tpl.Execute(buf, c.buildDot())
+}
+
+// resolveAttach resolves the configured attach values for the current request
+// and stores them on the context keyed by name. It is called once per request
+// before the template is executed.
+//
+// A value that is a single bare placeholder, such as {re}, resolves to a map of
+// every capture the replacer holds for that name: {name.0} is the full regexp
+// match, {name.1}, {name.2}, ... are the capture groups. So attach Route {re}
+// sets {{ .Route }} to the whole match set, and index .Route 0 is the full
+// match (the same string as attach R0 {re.0}). Any other value is resolved as
+// a string with placeholders replaced.
+func (c *TemplateContext) resolveAttach(r *http.Request) {
+	if c.config == nil || len(c.config.Attach) == 0 {
+		return
+	}
+	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	c.attached = make(map[string]any, len(c.config.Attach))
+	for _, a := range c.config.Attach {
+		c.attached[a.Name] = resolveAttachValue(repl, a.Value)
+	}
+}
+
+// barePlaceholderOnly matches a value that is exactly one bare {name}
+// placeholder and nothing else, capturing the name.
+var barePlaceholderOnly = regexp.MustCompile(`^\{([a-zA-Z0-9_]+)\}$`)
+
+// resolveAttachValue resolves one attach value. A value that is a single bare
+// placeholder with a {name.0} full match becomes a map of all its captures;
+// anything else is a string with placeholders replaced.
+func resolveAttachValue(repl *caddy.Replacer, value string) any {
+	if repl == nil {
+		return value
+	}
+	if m := barePlaceholderOnly.FindStringSubmatch(value); m != nil {
+		name := m[1]
+		// the Caddyfile adapter rewrites {re.N} to {http.regexp.N} but leaves a
+		// bare {re} alone, so resolve the full match set under the real namespace
+		ns := name
+		if name == "re" {
+			ns = "http.regexp"
+		}
+		if full := repl.ReplaceAll("{"+ns+".0}", ""); full != "" {
+			captures := map[int]any{}
+			for i := 0; ; i++ {
+				s := repl.ReplaceAll("{"+ns+"."+strconv.Itoa(i)+"}", "")
+				if s == "" {
+					break
+				}
+				captures[i] = s
+			}
+			return captures
+		}
+	}
+	return repl.ReplaceAll(value, "")
+}
+
+// buildDot returns the value the template is executed with. With no attach
+// configured it is the context itself, so behavior is byte-identical to the
+// stock handler. With attach configured it is a map carrying the context's
+// public surface ({{ .Args }}, {{ .Cookie }}, {{ .Host }}, ...) plus the
+// attached names, so {{ .Route }} resolves to an attached value.
+func (c *TemplateContext) buildDot() any {
+	if len(c.attached) == 0 {
+		return c
+	}
+	dot := map[string]any{
+		"Args":        c.Args,
+		"Req":         c.Req,
+		"RespHeader":  c.RespHeader,
+		"Cookie":      c.Cookie,
+		"Host":        c.Host,
+		"ClientIP":    c.ClientIP,
+		"RemoteIP":    c.RemoteIP,
+		"OriginalReq": c.OriginalReq,
+	}
+	for name, value := range c.attached {
+		dot[name] = value
+	}
+	return dot
 }
 
 func (c TemplateContext) funcPlaceholder(name string) (string, error) {

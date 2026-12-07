@@ -4,32 +4,7 @@ An extended replacement for Caddy's built-in `templates` handler, packaged as a
 drop-in Caddy v2 plugin.
 
 Caddy ships a `templates` directive that renders `text/template` files on the
-response path. It is deliberately small: a fixed set of functions, no front
-matter, no way to compose a page from reusable parts without registering Go
-code, and terse errors. This plugin keeps the exact directive name, module name,
-and Caddyfile syntax, so a site does not need to know which handler is running,
-and adds the features a content site actually needs.
-
-## Why this exists
-
-The handler was extracted from a larger self-hosted appliance project where the
-stock `templates` directive was the single biggest bottleneck for building
-content sites. Rather than fork Caddy or register a second directive under a new
-name, this plugin takes over the existing `templates` and `http.handlers.templates`
-registrations at startup. The result is one binary that behaves like Caddy to the
-operator and like a full templating engine to the site author.
-
-## What it replaces
-
-It replaces exactly one thing: Caddy's built-in `templates` handler.
-
-- Directive: `templates` (same name, same block syntax).
-- Module: `http.handlers.templates` (same JSON module ID).
-- Global option: `templates { include <dir> [<ext>] }` (new, see below).
-
-Everything else in Caddy is untouched. `file_server`, `encode`, `reverse_proxy`,
-and the rest keep working exactly as before; the only difference is that a file
-served through `templates` is rendered by this handler instead of the stock one.
+response path. This plugin modenizes many things.
 
 ### How it takes over
 
@@ -44,13 +19,10 @@ running the stock handler.
 
 ## What it adds
 
-Everything the stock handler already does is kept: the sprig function library,
-`include`, `readFile`, `import`, `httpInclude`, `markdown`, `splitFrontMatter`
-(YAML/TOML/JSON), `humanize`, `listFiles`, `fileStat`, `fileExists`, `stripHTML`,
-`env`, `placeholder`/`ph`, `httpError`, `maybe`, and `pathEscape`. On top of that
-stock surface, this handler adds:
+Everything the stock handler already does is kept:
 
-- Template functions defined as files in a directory, nestable through
+- Modern Sprout functions extend the old Sprig lineup
+- Template functions can now be defined as files in a directory, nestable through
   namespaces, so any HTML fragment becomes a callable function with no Go code
   (`templates { include <dir> [<ext>] }`). Not in the stock handler.
 - Automatic loading of every template function plugin compiled into the build
@@ -59,6 +31,12 @@ stock surface, this handler adds:
 - `return`, so a component can return structured data instead of text.
 - `header`, `redirect`, and `respond`, which act on the response and abort
   rendering (the stock handler only has `httpError`).
+- `import` accepts a glob, so one import pulls in a whole tree of partials.
+- `attach <name> <value>`, a `templates` subdirective that attaches a value to
+  the template dot for every request, so a template reads `{{ .Name }}` without
+  the caller threading it through `.Args`.
+- `render <file>`, a `templates` subdirective that renders one file as the whole
+  response, so a site needs neither `file_server` nor a body to render.
 - Clearer errors that name the missing function or field and the file and line.
 
 ## Why this is more than a patch
@@ -126,6 +104,8 @@ templates [<matcher>] {
 	mime <types...>
 	between <open_delim> <close_delim>
 	root <path>
+	attach <name> <value...>
+	render <file>
 	extensions {
 		<module> [<config>]
 	}
@@ -137,7 +117,50 @@ templates [<matcher>] {
 | `mime` | `text/html`, `text/plain`, `text/markdown` | response content types to render |
 | `between` | `{{` `}}` | template delimiters, exactly two |
 | `root` | `{http.vars.root}` | filesystem root for `include` and friends |
+| `attach <name> <value...>` | none | attach a value (placeholders allowed) to the dot as `{{ .Name }}`; repeatable |
+| `render <file>` | none | render one file from `root` as the whole response and stop; terminal, no `file_server` |
 | `extensions` | none, all are loaded | configure a function module or limit which load |
+
+`attach` and `render` are subdirectives of `templates` in a site block, not
+global options:
+
+```caddyfile
+:8080 {
+	templates {
+		root /srv/app/base/tpl
+		attach Route {http.request.uri.path}
+		render /thing.tpl
+	}
+}
+```
+
+With `attach` set, the template dot is a map that carries the context's public
+surface (`{{ .Args }}`, `{{ .Cookie }}`, `{{ .Host }}`, ...) plus the attached
+names, so `{{ .Route }}` resolves to the attached value. With no `attach`, the
+dot is the context, byte-identical to the stock handler.
+
+A value that is a single bare placeholder, such as `{re}`, resolves to a map of
+every capture the replacer holds for that name: index `0` is the full regexp
+match, `1`, `2`, ... are the capture groups. So a `path_regexp` matcher named
+`re` plus `attach Route {re}` gives `{{ index .Route 0 }}` (the whole match) and
+`{{ index .Route 1 }}` (the first group):
+
+```caddyfile
+:8080 {
+	@route path_regexp re /blog/([^/]+)/([^/]+)
+	handle @route {
+		templates {
+			attach Route {re}
+		}
+		respond "{{ index .Route 0 }} {{ index .Route 1 }} {{ index .Route 2 }}"
+	}
+}
+```
+
+`/blog/hello/2026` → `/blog/hello/2026 hello 2026`.
+
+`render` is terminal: the handler renders the file and does not call the next
+handler, so the site needs no `file_server` and no request body.
 
 `extensions` is only needed to pass configuration to a function module or to
 restrict the set that loads. Every module in the
@@ -153,6 +176,8 @@ JSON:
   "file_root": "/srv/www",
   "mime_types": ["text/html"],
   "delimiters": ["{{", "}}"],
+  "attach": [{"name": "Route", "value": "{http.request.uri.path}"}],
+  "render": "/thing.tpl",
   "match": {
     "diagram": {}
   }
@@ -221,7 +246,7 @@ All of Caddy's template functions are available. This plugin adds `return`,
 | --- | --- |
 | `include <file> [args...]` | render a file from `root` in place, arguments in `.Args` |
 | `readFile <file>` | contents of a file from `root`, not rendered |
-| `import <file>` | parse a file's `{{ define }}` blocks into the current template |
+| `import <glob>` | parse a file's `{{ define }}` blocks into the current template; a path with `*`, `?`, or `[` expands against `root` and every match is parsed in sorted order |
 | `httpInclude <uri>` | render another path on this server as if requested (max 3 levels) |
 | `listFiles <dir>` | names in a directory under `root` |
 | `fileExists <file>` | whether a file exists under `root` |

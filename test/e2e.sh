@@ -16,8 +16,12 @@ IMG=${IMG:-caddy-templates:test}
 NAME=caddy-templates-e2e
 P1=8080
 P2=8081
+P3=8082
+P4=8083
 BASE1="http://127.0.0.1:${P1}"
 BASE2="http://127.0.0.1:${P2}"
+BASE3="http://127.0.0.1:${P3}"
+BASE4="http://127.0.0.1:${P4}"
 FIX="$PWD/test/e2e/fixtures"
 BODY=/tmp/caddy-templates-e2e-body
 HDR=/tmp/caddy-templates-e2e-hdr
@@ -92,8 +96,10 @@ fi
 echo "e2e: starting container"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" \
-	-p "127.0.0.1:${P1}:${P1}" \
-	-p "127.0.0.1:${P2}:${P2}" \
+-p "127.0.0.1:${P1}:${P1}" \
+-p "127.0.0.1:${P2}:${P2}" \
+-p "127.0.0.1:${P3}:${P3}" \
+-p "127.0.0.1:${P4}:${P4}" \
 	-e E2E_VAR=envval \
 	-v "$FIX:/test:ro" \
 	"$IMG" run --config /test/Caddyfile --adapter caddyfile >/dev/null
@@ -130,6 +136,10 @@ req pathescape   200 'a%20b'              /pathescape.html
 req markdown     200 '<h1 id="hi">Hi</h1>' /markdown.html
 req httpinclude  200 'SNIPPET'            /httpinc.html
 req importer     200 'IMPORTED'           /importer.html
+req globimport   200 'BASE-OTHER'         /globimport.html
+req attach       200 'attached:/attach.html' /attach.html
+req render       200 'RENDERED:page'      /anything "$P3"
+req attach-re    200 'route0=[/blog/hello/2026] r0=[/blog/hello/2026] r1=[hello] r2=[2026]' /blog/hello/2026 "$P4"
 
 # front matter in all three formats
 echo "e2e: front matter"

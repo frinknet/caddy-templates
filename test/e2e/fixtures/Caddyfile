@@ -7,7 +7,9 @@
 
 :8080 {
 	root * /test/site
-	templates
+	templates {
+		attach Route {http.request.uri.path}
+	}
 	file_server
 }
 
@@ -17,4 +19,24 @@
 		between <% %>
 	}
 	file_server
+}
+
+:8082 {
+	templates {
+		root /test/site/renderroot
+		render /thing.tpl
+	}
+}
+
+:8083 {
+	@route path_regexp re /blog/([^/]+)/([^/]+)
+	handle @route {
+		templates {
+			attach Route {re}
+			attach R0 {re.0}
+			attach R1 {re.1}
+			attach R2 {re.2}
+		}
+		respond "route0=[{{ index .Route 0 }}] r0=[{{ .R0 }}] r1=[{{ .R1 }}] r2=[{{ .R2 }}]"
+	}
 }

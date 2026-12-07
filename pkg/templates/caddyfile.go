@@ -15,6 +15,8 @@
 package templates
 
 import (
+	"strings"
+
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -28,6 +30,8 @@ import (
 //	    mime <types...>
 //	    between <open_delim> <close_delim>
 //	    root <path>
+//	    attach <name> <value...>
+//	    render <file>
 //	    extensions {
 //	        <module> [<config>]
 //	    }
@@ -53,6 +57,20 @@ func parseArchetype(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 			}
 		case "root":
 			if !h.Args(&t.FileRoot) {
+				return nil, h.ArgErr()
+			}
+		case "attach":
+			if !h.NextArg() {
+				return nil, h.ArgErr()
+			}
+			name := h.Val()
+			value := strings.Join(h.RemainingArgs(), " ")
+			t.Attach = append(t.Attach, AttachEntry{Name: name, Value: value})
+		case "render":
+			if !h.Args(&t.Render) {
+				return nil, h.ArgErr()
+			}
+			if h.NextArg() {
 				return nil, h.ArgErr()
 			}
 		case "extensions":
