@@ -251,7 +251,7 @@ func (c TemplateContext) funcInclude(filename string, args ...any) (string, erro
 // If the file calls the return function, its argument is returned to the
 // caller instead of the rendered text, so a component can return structured
 // data (maps, slices, numbers, ...) rather than only text.
-func (c TemplateContext) funcFromFile(name string, index int, filename string) func(args ...any) (any, error) {
+func (c TemplateContext) funcFromFile(name string, index int, rp resolvedPath) func(args ...any) (any, error) {
 	return func(args ...any) (any, error) {
 		// mark that this file's entry is the one being rendered, so that a
 		// call to its own name inside it resolves to the entry below it
@@ -268,17 +268,15 @@ func (c TemplateContext) funcFromFile(name string, index int, filename string) f
 		bodyBuf.Reset()
 		defer bufPool.Put(bodyBuf)
 
-		// the file comes from the configured function directory, not from the
-		// site root, so it is read straight from disk
-		body, err := os.ReadFile(filename)
+		body, err := fs.ReadFile(rp.fsys, rp.path)
 		if err != nil {
-			return "", fmt.Errorf("%s: %v", filename, err)
+			return "", fmt.Errorf("%s: %v", rp.path, err)
 		}
 		bodyBuf.Write(body)
 
 		c.Args = args
 
-		err = c.executeTemplateInBuffer(filename, bodyBuf)
+		err = c.executeTemplateInBuffer(rp.path, bodyBuf)
 		if err != nil {
 			return "", err
 		}

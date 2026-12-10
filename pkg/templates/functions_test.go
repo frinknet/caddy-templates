@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -78,7 +79,7 @@ func TestLoadFuncFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -109,7 +110,7 @@ func TestLoadFuncFilesExpandsGlobs(t *testing.T) {
 		}
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: filepath.Join(root, "*", "inc"), Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: filepath.Join(root, "*", "inc"), Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -176,7 +177,7 @@ func TestLoadFuncFilesRejectsInvalidNames(t *testing.T) {
 	}
 }
 
-func keys(m map[string][]string) []string {
+func keys(m map[string][]resolvedPath) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
@@ -337,7 +338,7 @@ func TestDirFuncsDispatchesThroughNamespaces(t *testing.T) {
 		}
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -363,7 +364,7 @@ func TestDirFuncsDispatchReportsAnUnknownName(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -428,7 +429,7 @@ func TestFuncFileLowestLayerShadowsABuiltin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -455,7 +456,7 @@ func TestReturnFunctionReturnsValueFromComponent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -481,7 +482,7 @@ func TestReturnFunctionCanReturnSlices(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -508,7 +509,7 @@ func TestReturnFunctionWithoutReturnFallsBackToText(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -570,7 +571,7 @@ func TestHeaderFunctionSetsResponseHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}
@@ -605,7 +606,7 @@ func TestHeaderFunctionOverwritesExistingHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}})
+	set, err := loadFuncFiles([]FuncDir{{Dir: dir, Ext: ".html"}}, nil)
 	if err != nil {
 		t.Fatalf("loadFuncFiles: %v", err)
 	}

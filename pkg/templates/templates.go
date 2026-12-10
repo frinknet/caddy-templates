@@ -552,7 +552,7 @@ func (t *Templates) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("loading template functions: %v", err)
 	}
 	if app, ok := funcs.(*Funcs); ok && len(app.Dirs) > 0 {
-		t.funcs, err = loadFuncFiles(app.Dirs)
+		t.funcs, err = loadFuncFiles(app.Dirs, t.fsmap)
 		if err != nil {
 			return err
 		}
