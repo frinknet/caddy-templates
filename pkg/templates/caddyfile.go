@@ -96,6 +96,26 @@ func parseArchetype(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 				}
 				t.ExtensionsRaw[extensionModuleName] = caddyconfig.JSON(cf, nil)
 			}
+		case "markdown":
+			if h.NextArg() {
+				return nil, h.ArgErr()
+			}
+			if t.MarkdownExtensionsRaw != nil {
+				return nil, h.Err("markdown already specified")
+			}
+			t.MarkdownExtensionsRaw = make(caddy.ModuleMap)
+			for nesting := h.Nesting(); h.NextBlock(nesting); {
+				extensionModuleName := h.Val()
+				modID := "goldmark.extensions." + extensionModuleName
+				unm, err := caddyfile.UnmarshalModule(h.Dispenser, modID)
+				if err != nil {
+					return nil, err
+				}
+				if _, ok := unm.(MarkdownExtension); !ok {
+					return nil, h.Errf("module %s (%T) is not a markdown extension", modID, unm)
+				}
+				t.MarkdownExtensionsRaw[extensionModuleName] = caddyconfig.JSON(unm, nil)
+			}
 		}
 	}
 	return t, nil

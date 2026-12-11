@@ -34,14 +34,9 @@ import (
 	"text/template"
 	"time"
 
-	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
 	"github.com/dustin/go-humanize"
 	"github.com/go-sprout/sprout/sprigin"
 	"github.com/yuin/goldmark"
-	highlighting "github.com/yuin/goldmark-highlighting/v2"
-	"github.com/yuin/goldmark/extension"
-	"github.com/yuin/goldmark/parser"
-	gmhtml "github.com/yuin/goldmark/renderer/html"
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
@@ -735,26 +730,15 @@ func (TemplateContext) funcStripHTML(s string) string {
 
 // funcMarkdown renders the markdown body as HTML. The resulting
 // HTML is NOT escaped so that it can be rendered as HTML.
-func (TemplateContext) funcMarkdown(input any) (string, error) {
+func (c TemplateContext) funcMarkdown(input any) (string, error) {
 	inputStr := caddy.ToString(input)
 
-	md := goldmark.New(
-		goldmark.WithExtensions(
-			extension.GFM,
-			extension.Footnote,
-			highlighting.NewHighlighting(
-				highlighting.WithFormatOptions(
-					chromahtml.WithClasses(true),
-				),
-			),
-		),
-		goldmark.WithParserOptions(
-			parser.WithAutoHeadingID(),
-		),
-		goldmark.WithRendererOptions(
-			gmhtml.WithUnsafe(), // TODO: this is not awesome, maybe should be configurable?
-		),
-	)
+	md := c.markdown()
+	if md == nil {
+		// no configuration available (e.g. called directly in tests); use the
+		// default processor
+		md = defaultMarkdown()
+	}
 
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -766,6 +750,16 @@ func (TemplateContext) funcMarkdown(input any) (string, error) {
 	}
 
 	return buf.String(), nil
+}
+
+// markdown returns the cached goldmark processor, or nil when the context has
+// no configuration (for example when funcMarkdown is called directly in a test
+// rather than through a provisioned handler).
+func (c TemplateContext) markdown() goldmark.Markdown {
+	if c.config != nil {
+		return c.config.markdown
+	}
+	return nil
 }
 
 // funcSplitFrontMatter parses front matter out from the beginning of input,

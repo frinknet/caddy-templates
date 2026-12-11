@@ -109,6 +109,9 @@ templates [<matcher>] {
 	extensions {
 		<module> [<config>]
 	}
+	markdown {
+		extension <module> [<config>]
+	}
 }
 ```
 
@@ -120,6 +123,7 @@ templates [<matcher>] {
 | `attach <name> <value...>` | none | attach a value (placeholders allowed) to the dot as `{{ .Name }}`; repeatable |
 | `render <file>` | none | render one file from `root` as the whole response and stop; terminal, no `file_server` |
 | `extensions` | none, all are loaded | configure a function module or limit which load |
+| `markdown` | none | configure markdown extensions; GFM, footnotes, and syntax highlighting are always on |
 
 `attach` and `render` are subdirectives of `templates` in a site block, not
 global options:
@@ -309,6 +313,10 @@ the client.
 - `httpInclude` makes an internal request; a route that matches its own output
   can loop until the three-level limit.
 - `markdown` keeps raw HTML in its input; escape markup you do not want rendered.
+- Plugins can extend the default goldmark processor by implementing `MarkdownExtension`
+  and registering a module in the `goldmark.extensions` namespace,
+  then enabling it under the `markdown { extension ... }` subdirective. Extenders run once
+  when the processor is built and are cached for every request.
 - Sprig's random and crypto helpers make output non-deterministic; avoid them in
   anything cached.
 

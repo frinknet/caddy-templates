@@ -37,6 +37,7 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/go-sprout/sprout/sprigin"
+	"github.com/yuin/goldmark"
 	"go.uber.org/zap/exp/zapslog"
 )
 
@@ -490,6 +491,13 @@ type Templates struct {
 	// configuration or to restrict which functions are loaded.
 	ExtensionsRaw caddy.ModuleMap `json:"match,omitempty" caddy:"namespace=http.handlers.templates.functions"`
 
+	// MarkdownExtensionsRaw configures markdown extensions, keyed by extension
+	// name. Each extension is a module in the
+	// `http.handlers.templates.markdown.extensions` namespace and implements
+	// MarkdownExtension. List them under the `markdown { extension ... }`
+	// subdirective to apply them; they stack on top of the built-ins.
+	MarkdownExtensionsRaw caddy.ModuleMap `json:"markdown,omitempty" caddy:"namespace=http.handlers.templates.markdown.extensions"`
+
 	// Attach lists values to attach to the template dot for every request this
 	// handler serves, so a template reads one as {{ .Name }} without the caller
 	// threading it through .Args. The value may contain placeholders, which are
@@ -507,6 +515,7 @@ type Templates struct {
 	customFuncs []template.FuncMap
 	funcs       *funcSet
 	sprigFuncs  template.FuncMap
+	markdown    goldmark.Markdown // built once at Provision
 	fsmap       caddy.FileSystems // filesystem registry, set during Provision
 	logger      *zap.Logger
 }
@@ -540,6 +549,13 @@ func (t *Templates) Provision(ctx caddy.Context) error {
 	// build the sprig functions with the server's logger, so that the warnings
 	// about deprecated signatures show up in the log instead of on stderr
 	t.sprigFuncs = sprigin.FuncMapWith(sprigin.WithLogger(slog.New(zapslog.NewHandler(ctx.Logger().Core()))))
+
+	var err error
+
+	t.markdown, err = buildMarkdown(ctx, t.MarkdownExtensionsRaw)
+	if err != nil {
+		return fmt.Errorf("building markdown processor: %v", err)
+	}
 
 	customFuncs, err := t.loadCustomFuncs(ctx)
 	if err != nil {

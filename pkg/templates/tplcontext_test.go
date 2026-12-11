@@ -92,6 +92,25 @@ func TestMarkdown(t *testing.T) {
 	}
 }
 
+func TestMarkdownBuildsDefaultProcessor(t *testing.T) {
+	md, err := buildMarkdown(newTestContext(t), nil)
+	if err != nil {
+		t.Fatalf("buildMarkdown: %v", err)
+	}
+	if md == nil {
+		t.Fatal("expected a markdown processor")
+	}
+
+	// built-ins still render markdown correctly
+	var buf bytes.Buffer
+	if err := md.Convert([]byte("_hi_"), &buf); err != nil {
+		t.Fatalf("markdown convert: %v", err)
+	}
+	if !strings.Contains(buf.String(), "<em>") {
+		t.Errorf("expected emphasis from default processor, got %q", buf.String())
+	}
+}
+
 func TestCookie(t *testing.T) {
 	for i, test := range []struct {
 		cookie     *http.Cookie

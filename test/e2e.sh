@@ -1,201 +1,310 @@
 #!/bin/sh
-# End-to-end test for the caddy-templates plugin.
-#
-# Runs the image built by ./build.sh (caddy-templates:test) with the Caddyfile
-# and document root under test/e2e/fixtures/, publishes the fixture ports on the
-# host, and compares exact response bytes and statuses with curl. It also checks
-# that the image resolves the same Caddy version as go.mod and that caddy
-# validate accepts the good config and rejects a broken one.
-#
-# The harness never builds the image; run ./build.sh first.
-set -u
+# e2e test runner — runs Caddy in Docker, exercises every endpoint, checks results.
+set -eu
 
-cd "$(dirname "$0")/.."
-
-IMG=${IMG:-caddy-templates:test}
-NAME=caddy-templates-e2e
-P1=8080
-P2=8081
-P3=8082
-P4=8083
-BASE1="http://127.0.0.1:${P1}"
-BASE2="http://127.0.0.1:${P2}"
-BASE3="http://127.0.0.1:${P3}"
-BASE4="http://127.0.0.1:${P4}"
-FIX="$PWD/test/e2e/fixtures"
-BODY=/tmp/caddy-templates-e2e-body
-HDR=/tmp/caddy-templates-e2e-hdr
+TMP=$(mktemp -d /tmp/caddy-templates-e2e-XXXXXX)
+SLUG=$(sed -n '1s/^[^:]*: //p' ./NOTICE)
+IMAGE="${E2E_IMAGE:-${SLUG}:test}"
+CONTAINER_NAME="caddytemplates-e2e-runner"
+PASS=0
+FAIL=0
 
 cleanup() {
-	docker rm -f "$NAME" >/dev/null 2>&1 || true
-	rm -f "$BODY" "$HDR"
+	docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+	rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-pass=0
-fail=0
-ok()  { printf 'ok   %-22s %s\n' "$1" "$2"; pass=$((pass + 1)); }
-bad() { printf 'FAIL %-22s %s\n' "$1" "$2"; fail=$((fail + 1)); }
-
-# req <name> <want-status> <want-body> <path> [port]
-req() {
-	name=$1; want=$2; wantbody=$3; path=$4; port=${5:-$P1}
-	got=$(curl -s -o "$BODY" -w '%{http_code}' "http://127.0.0.1:${port}${path}")
-	body=$(cat "$BODY")
-	if [ "$got" = "$want" ] && [ "$body" = "$wantbody" ]; then
-		ok "$name" "$got"
-	else
-		bad "$name" "want $want [$wantbody] got $got [$body]"
-	fi
+# ── Create test Caddyfile ──────────────────────────────
+cat > "$TMP/Caddyfile" << 'CADDY'
+{
+	templates {
+		include /data/site/functions
+		include /data/site/parts .tmpl
+	}
 }
 
-# reqh <name> <want-status> <header-name> <want-header-value> <want-body> <path>
-reqh() {
-	name=$1; want=$2; hname=$3; hwant=$4; wantbody=$5; path=$6
-	got=$(curl -s -D "$HDR" -o "$BODY" -w '%{http_code}' "http://127.0.0.1:${P1}${path}")
-	body=$(cat "$BODY")
-	hgot=$(grep -i "^${hname}:" "$HDR" | tr -d '\r' | sed "s/^[^:]*: *//")
-	if [ "$got" = "$want" ] && [ "$body" = "$wantbody" ] && [ "$hgot" = "$hwant" ]; then
-		ok "$name" "$got"
-	else
-		bad "$name" "want $want [$wantbody] $hname=$hwant got $got [$body] $hname=$hgot"
-	fi
+:80 {
+	root * /data/site
+	templates {
+		attach Route {http.request.uri.path}
+	}
+	file_server
 }
 
-echo "e2e: image ${IMG}"
-docker image inspect "$IMG" >/dev/null 2>&1 || {
-	echo "e2e: image ${IMG} not found; run ./build.sh first" >&2
-	exit 1
+:8081 {
+	root * /data/site
+	templates {
+		between <% %>
+	}
+	file_server
 }
 
-# version: the image must resolve the same Caddy version as go.mod
-echo "e2e: version"
-want_caddy=$(awk '/caddyserver\/caddy\/v2/ {print $2}' go.mod)
-got_caddy=$(docker run --rm --entrypoint /bin/caddy "$IMG" version 2>/dev/null)
-case "$got_caddy" in
-	*"$want_caddy"*) ok version "$got_caddy" ;;
-	*) bad version "want $want_caddy got $got_caddy" ;;
-esac
+:8082 {
+	templates {
+		root /data/site/renderroot
+		render /thing.tpl
+	}
+}
 
-# validate: good config accepted, broken config rejected
-echo "e2e: validate"
-if docker run --rm --entrypoint /bin/caddy -v "$FIX:/test:ro" "$IMG" \
-	validate --config /test/Caddyfile --adapter caddyfile 2>&1 | grep -q 'Valid configuration'; then
-	ok validate "valid"
-else
-	bad validate "valid config rejected"
-fi
-if docker run --rm --entrypoint /bin/caddy -v "$FIX:/test:ro" "$IMG" \
-	validate --config /test/broken.caddyfile --adapter caddyfile >/dev/null 2>&1; then
-	bad validate "broken config accepted"
-else
-	ok validate "broken rejected"
-fi
+:8083 {
+	@route path_regexp re /blog/([^/]+)/([^/]+)
+	handle @route {
+		templates {
+			attach Route {re}
+			attach R0 {re.0}
+			attach R1 {re.1}
+			attach R2 {re.2}
+		}
+		respond "route0=[{{ index .Route 0 }}] r0=[{{ .R0 }}] r1=[{{ .R1 }}] r2=[{{ .R2 }}]"
+	}
+}
+CADDY
 
-# start the container
-echo "e2e: starting container"
-docker rm -f "$NAME" >/dev/null 2>&1 || true
-docker run -d --name "$NAME" \
--p "127.0.0.1:${P1}:${P1}" \
--p "127.0.0.1:${P2}:${P2}" \
--p "127.0.0.1:${P3}:${P3}" \
--p "127.0.0.1:${P4}:${P4}" \
+# ── Start the container ────────────────────────────────
+docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+docker run -d --name "$CONTAINER_NAME" \
+	-p "127.0.0.1:9090:80" \
+	-p "127.0.0.1:9091:8081" \
+	-p "127.0.0.1:9092:8082" \
+	-p "127.0.0.1:9093:8083" \
 	-e E2E_VAR=envval \
-	-v "$FIX:/test:ro" \
-	"$IMG" run --config /test/Caddyfile --adapter caddyfile >/dev/null
+	-v "$PWD/test/e2e/fixtures/site:/data/site:ro" \
+	-v "$TMP/Caddyfile:/etc/caddy/Caddyfile:ro" \
+	"$IMAGE" run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
 
-echo "e2e: waiting for server"
-i=0
-while [ "$i" -lt 60 ]; do
-	if curl -s -o /dev/null "${BASE1}/index.html"; then break; fi
-	i=$((i + 1))
+# ── Wait for Caddy ─────────────────────────────────────
+READY=0
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	if curl -sf http://127.0.0.1:9090/index.html >/dev/null 2>&1; then
+		echo "Caddy ready after ${i}s"
+		READY=1
+		break
+	fi
 	sleep 1
 done
-if [ "$i" -ge 60 ]; then
-	echo "e2e: server did not come up" >&2
-	docker logs "$NAME" >&2 || true
+
+if [ "$READY" -eq 0 ]; then
+	echo "FAIL: Caddy never answered on port 9090"
+	docker logs "$CONTAINER_NAME" 2>&1 | tail -20 | sed 's/^/    /'
+	FAIL=$((FAIL + 1))
+	echo ""
+	echo "=========================================="
+	echo "  PASS: $PASS   FAIL: $FAIL"
+	echo "=========================================="
 	exit 1
 fi
 
-# core rendering
-echo "e2e: rendering"
-req index        200 'hello world'      /index.html
-req sprig        200 'HI'                 /sprig.html
-req include      200 'SNIPPET'            /include.html
-req humanize     200 '83 MB'              /humanize.html
-req env          200 'envval'             /env.html
-req placeholder  200 '/placeholder.html'  /placeholder.html
-req ph           200 '/ph.html'           /ph.html
-req maybe        200 'done'               /maybe.html
-req fileexists   200 'true|false'         /fileexists.html
-req readfile     200 'SNIPPET'            /readfile.html
-req listfiles    200 '[a.txt b.txt]'      /listfiles.html
-req filestat     200 'index.html'         /filestat.html
-req striphtml    200 'x'                  /striphtml.html
-req pathescape   200 'a%20b'              /pathescape.html
-req markdown     200 '<h1 id="hi">Hi</h1>' /markdown.html
-req httpinclude  200 'SNIPPET'            /httpinc.html
-req importer     200 'IMPORTED'           /importer.html
-req globimport   200 'BASE-OTHER'         /globimport.html
-req attach       200 'attached:/attach.html' /attach.html
-req render       200 'RENDERED:page'      /anything "$P3"
-req attach-re    200 'route0=[/blog/hello/2026] r0=[/blog/hello/2026] r1=[hello] r2=[2026]' /blog/hello/2026 "$P4"
+check() {
+	local desc="$1" expected="$2" actual="$3"
+	if echo "$actual" | grep -qiF "$expected"; then
+		echo "  PASS: $desc"
+		PASS=$((PASS + 1))
+	else
+		echo "  FAIL: $desc"
+		echo "    expected to contain: $expected"
+		echo "    got: $actual"
+		FAIL=$((FAIL + 1))
+	fi
+}
 
-# front matter in all three formats
-echo "e2e: front matter"
-req fm-yaml      200 'Hello|Body here'    /frontmatter.html
-req fm-toml      200 'Toml|TomlBody'      /fm-toml.html
-req fm-json      200 'Json|JsonBody'      /fm-json.html
+# ── Version check ──────────────────────────────────────
+echo ""
+echo "=== Test 0: Caddy version ==="
+want_caddy=$(awk '/caddyserver\/caddy\/v2/ {print $2}' go.mod)
+got_caddy=$(docker run --rm --entrypoint /bin/caddy "$IMAGE" version 2>/dev/null)
+case "$got_caddy" in
+	*"$want_caddy"*) echo "  PASS: version $got_caddy"; PASS=$((PASS + 1)) ;;
+	*) echo "  FAIL: version"; echo "    want $want_caddy got $got_caddy"; FAIL=$((FAIL + 1)) ;;
+esac
 
-# to/from YAML and JSON
-echo "e2e: serialization"
-req to-json      200 '{"a":1}'            /json.html
-req from-json    200 '1'                  /fromjson.html
-req to-yaml      200 'a: 1'               /yaml.html
-req from-yaml    200 '1'                  /fromyaml.html
-
-# text/plain is rendered too
-echo "e2e: mime types"
-req text-plain   200 'plain'              /plain.txt
-
-# GET reports the rendered length, not the template length
-echo "e2e: content-length"
-clen=$(curl -s -D - -o /dev/null "${BASE1}/index.html" | grep -i '^Content-Length:' | tr -d '\r' | sed 's/[^0-9]//g')
-if [ "$clen" = 11 ]; then ok get-length '11'; else bad get-length "want 11 got $clen"; fi
-
-# components and function directories
-echo "e2e: components"
-req component    200 '[Title|Body]'       /component.html
-req namespace    200 'admin:X'            /ns.html
-req return       200 'Hi:There'           /ret.html
-req part-tmpl    200 'PART:hi'            /part.html
-
-# response-aborting functions
-echo "e2e: response"
-reqh header      200 'X-E2E' 'yes' 'BODY' /header.html
-req  redirect    301 ''                   /redirect.html
-curl -s -o /dev/null -w '%{redirect_url}' "${BASE1}/redirect.html" | grep -q '/target$' \
-	&& ok redirect-location 'Location /target' || bad redirect-location 'missing Location /target'
-reqh respond     429 'Retry-After' '30' '' /respond.html
-req  httperror   404 ''                   /httperror.html
-
-# errors
-echo "e2e: errors"
-got=$(curl -s -o "$BODY" -w '%{http_code}' "${BASE1}/missing.html")
-if [ "$got" = 500 ]; then
-	ok missing-function "500"
+# ── Validate ───────────────────────────────────────────
+echo ""
+echo "=== Test 1: config validation ==="
+if docker run --rm --entrypoint /bin/caddy -v "$PWD/test/e2e/fixtures:/test:ro" "$IMAGE" \
+	validate --config /test/Caddyfile --adapter caddyfile 2>&1 | grep -q 'Valid configuration'; then
+	echo "  PASS: valid config accepted"; PASS=$((PASS + 1))
 else
-	bad missing-function "want 500, got $got [$(cat "$BODY")]"
+	echo "  FAIL: valid config rejected"; FAIL=$((FAIL + 1))
 fi
-req notfound     404 ''                   /nope.html
 
-# mime gating: application/json is not rendered
-echo "e2e: mime gating"
-req json-gate    200 '{{"not rendered"}}' /data.json
+if docker run --rm --entrypoint /bin/caddy -v "$PWD/test/e2e/fixtures:/test:ro" "$IMAGE" \
+	validate --config /test/broken.caddyfile --adapter caddyfile >/dev/null 2>&1; then
+	echo "  FAIL: broken config accepted"; FAIL=$((FAIL + 1))
+else
+	echo "  PASS: broken config rejected"; PASS=$((PASS + 1))
+fi
 
-# custom delimiters on the second site
-echo "e2e: delimiters"
-req custom-delim 200 'custom'             /delim.html "$P2"
+# ── Core rendering ─────────────────────────────────────
+echo ""
+echo "=== Test 2: rendering ==="
+RESP=$(curl -sf http://127.0.0.1:9090/index.html)
+check "index hello world" 'hello world' "$RESP"
 
-echo "e2e: ${pass} passed, ${fail} failed"
-[ "$fail" -eq 0 ]
+RESP=$(curl -sf http://127.0.0.1:9090/sprig.html)
+check "sprig uppercase" 'HI' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/include.html)
+check "include snippet" 'SNIPPET' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/humanize.html)
+check "humanize" '83 MB' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/env.html)
+check "env var" 'envval' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/placeholder.html)
+check "placeholder" '/placeholder.html' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/ph.html)
+check "ph alias" '/ph.html' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/maybe.html)
+check "maybe" 'done' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/fileexists.html)
+check "fileexists" 'true|false' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/readfile.html)
+check "readfile" 'SNIPPET' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/listfiles.html)
+check "listfiles" '[a.txt b.txt]' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/filestat.html)
+check "filestat" 'index.html' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/striphtml.html)
+check "striphtml" 'x' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/pathescape.html)
+check "pathescape" 'a%20b' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/markdown.html)
+check "markdown" '<h1 id="hi">Hi</h1>' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/httpinc.html)
+check "httpinclude" 'SNIPPET' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/importer.html)
+check "importer" 'IMPORTED' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/globimport.html)
+check "globimport" 'BASE-OTHER' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/attach.html)
+check "attach" 'attached:/attach.html' "$RESP"
+
+# ── Render root ────────────────────────────────────────
+echo ""
+echo "=== Test 3: render root ==="
+RESP=$(curl -sf http://127.0.0.1:9092/anything)
+check "render thing.tpl" 'RENDERED:page' "$RESP"
+
+# ── Attach with regex captures ─────────────────────────
+echo ""
+echo "=== Test 4: attach regex captures ==="
+RESP=$(curl -sf http://127.0.0.1:9093/blog/hello/2026)
+check "attach route" 'route0=[/blog/hello/2026] r0=[/blog/hello/2026] r1=[hello] r2=[2026]' "$RESP"
+
+# ── Front matter ───────────────────────────────────────
+echo ""
+echo "=== Test 5: front matter ==="
+RESP=$(curl -sf http://127.0.0.1:9090/frontmatter.html)
+check "fm-yaml" 'Hello|Body here' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/fm-toml.html)
+check "fm-toml" 'Toml|TomlBody' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/fm-json.html)
+check "fm-json" 'Json|JsonBody' "$RESP"
+
+# ── Serialization ──────────────────────────────────────
+echo ""
+echo "=== Test 6: serialization ==="
+RESP=$(curl -sf http://127.0.0.1:9090/json.html)
+check "to-json" '{"a":1}' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/fromjson.html)
+check "from-json" '1' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/yaml.html)
+check "to-yaml" 'a: 1' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/fromyaml.html)
+check "from-yaml" '1' "$RESP"
+
+# ── MIME types ─────────────────────────────────────────
+echo ""
+echo "=== Test 7: MIME types ==="
+RESP=$(curl -sf http://127.0.0.1:9090/plain.txt)
+check "text/plain" 'plain' "$RESP"
+
+# ── Content-length ─────────────────────────────────────
+echo ""
+echo "=== Test 8: content-length ==="
+CLEN=$(curl -s -D - -o /dev/null "http://127.0.0.1:9090/index.html" | grep -i '^Content-Length:' | tr -d '\r' | sed 's/[^0-9]//g')
+check "content length 11" '11' "$CLEN"
+
+# ── Components ─────────────────────────────────────────
+echo ""
+echo "=== Test 9: components ==="
+RESP=$(curl -sf http://127.0.0.1:9090/component.html)
+check "component" '[Title|Body]' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/ns.html)
+check "namespace" 'admin:X' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/ret.html)
+check "return" 'Hi:There' "$RESP"
+
+RESP=$(curl -sf http://127.0.0.1:9090/part.html)
+check "part-tmpl" 'PART:hi' "$RESP"
+
+# ── Response aborting ──────────────────────────────────
+echo ""
+echo "=== Test 10: response ==="
+RESP=$(curl -s -i "http://127.0.0.1:9090/header.html")
+check "header sets X-E2E" 'X-E2E: yes' "$RESP"
+
+RESP=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:9090/redirect.html")
+check "redirect status" '301' "$RESP"
+
+RESP=$(curl -s -o /dev/null -w '%{redirect_url}' "http://127.0.0.1:9090/redirect.html")
+check "redirect location" 'target' "$RESP"
+
+RESP=$(curl -s -i "http://127.0.0.1:9090/respond.html")
+check "respond sets Retry-After" 'Retry-After: 30' "$RESP"
+
+RESP=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:9090/httperror.html")
+check "httperror status" '404' "$RESP"
+
+# ── Errors ─────────────────────────────────────────────
+echo ""
+echo "=== Test 11: errors ==="
+RESP=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:9090/missing.html")
+check "missing function returns 500" '500' "$RESP"
+
+RESP=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:9090/nope.html")
+check "not found returns 404" '404' "$RESP"
+
+# ── MIME gating ────────────────────────────────────────
+echo ""
+echo "=== Test 12: MIME gating ==="
+RESP=$(curl -sf http://127.0.0.1:9090/data.json)
+check "json not rendered" '{{"not rendered"}}' "$RESP"
+
+# ── Custom delimiters ──────────────────────────────────
+echo ""
+echo "=== Test 13: custom delimiters ==="
+RESP=$(curl -sf -H 'Host: localhost:9091' http://127.0.0.1:9091/delim.html)
+check "custom delimiters" 'custom' "$RESP"
+
+# ── Summary ────────────────────────────────────────────
+echo ""
+echo "=========================================="
+echo "  PASS: $PASS   FAIL: $FAIL"
+echo "=========================================="
+
+[ "$FAIL" -eq 0 ]

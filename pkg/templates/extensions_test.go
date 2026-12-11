@@ -1,16 +1,20 @@
 package templates
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"text/template"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/yuin/goldmark"
 	"go.uber.org/zap"
 )
 
@@ -250,4 +254,122 @@ func containsString(haystack []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// testMarkdownExtension is a markdown extension used by tests. It records that
+// Extend was called and the config it received.
+type testMarkdownExtension struct {
+	Required string `json:"required,omitempty"`
+}
+
+func (testMarkdownExtension) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "goldmark.extensions.testmarkdown",
+		New: func() caddy.Module { return new(testMarkdownExtension) },
+	}
+}
+
+func (*testMarkdownExtension) Provision(caddy.Context) error { return nil }
+
+var testMarkdownExtended bool
+var testMarkdownRaw json.RawMessage
+
+func (m *testMarkdownExtension) Extend(_ goldmark.Markdown, raw json.RawMessage) error {
+	testMarkdownExtended = true
+	testMarkdownRaw = raw
+	return nil
+}
+
+// testBrokenMarkdownExtension always fails to provision.
+type testBrokenMarkdownExtension struct{}
+
+func (testBrokenMarkdownExtension) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "goldmark.extensions.testbrokenmarkdown",
+		New: func() caddy.Module { return new(testBrokenMarkdownExtension) },
+	}
+}
+
+func (*testBrokenMarkdownExtension) Provision(caddy.Context) error {
+	return errors.New("cannot provision")
+}
+
+func (*testBrokenMarkdownExtension) Extend(goldmark.Markdown, json.RawMessage) error {
+	return nil
+}
+
+var registerTestMarkdownExtensionsOnce sync.Once
+
+func registerTestMarkdownExtensions() {
+	registerTestMarkdownExtensionsOnce.Do(func() {
+		for _, mod := range []caddy.Module{
+			testMarkdownExtension{},
+			testBrokenMarkdownExtension{},
+		} {
+			caddy.RegisterModule(mod)
+		}
+	})
+}
+
+func TestBuildMarkdownAppliesExtension(t *testing.T) {
+	registerTestMarkdownExtensions()
+
+	testMarkdownExtended = false
+	testMarkdownRaw = nil
+
+	md, err := buildMarkdown(newTestContext(t), caddy.ModuleMap{
+		"testmarkdown": []byte(`{"required":"yes"}`),
+	})
+	if err != nil {
+		t.Fatalf("buildMarkdown: %v", err)
+	}
+	if md == nil {
+		t.Fatal("expected a markdown processor")
+	}
+	if !testMarkdownExtended {
+		t.Errorf("expected testmarkdown extension to be applied")
+	}
+	if string(testMarkdownRaw) != `{"required":"yes"}` {
+		t.Errorf("expected extension config %q, got %q", `{"required":"yes"}`, testMarkdownRaw)
+	}
+
+	// the built-in extensions are still present: a list renders as HTML
+	out, err := renderMarkdown(md, "- a\n- b\n")
+	if err != nil {
+		t.Fatalf("markdown convert: %v", err)
+	}
+	if !strings.Contains(out, "<ul>") {
+		t.Errorf("expected GFM list output, got %q", out)
+	}
+}
+
+func TestBuildMarkdownUnknownExtensionErrors(t *testing.T) {
+	registerTestMarkdownExtensions()
+
+	_, err := buildMarkdown(newTestContext(t), caddy.ModuleMap{
+		"nosuchmarkdownextension": []byte(`{}`),
+	})
+	if err == nil {
+		t.Fatal("expected an error for an unknown markdown extension")
+	}
+}
+
+func TestBuildMarkdownConfiguredExtensionFailureIsFatal(t *testing.T) {
+	registerTestMarkdownExtensions()
+
+	_, err := buildMarkdown(newTestContext(t), caddy.ModuleMap{
+		"testbrokenmarkdown": []byte(`{}`),
+	})
+	if err == nil {
+		t.Fatal("expected an error for a configured markdown extension that cannot provision")
+	}
+}
+
+// renderMarkdown converts markdown with md and returns the rendered HTML.
+func renderMarkdown(md goldmark.Markdown, input string) (string, error) {
+	var buf bytes.Buffer
+	if err := md.Convert([]byte(input), &buf); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
